@@ -11,6 +11,7 @@
     ],
   },
   "files": [
+    { "kind": "folder", "path": "src", "target-membership": [ "Tandem" ] },
     { "path": "CONTRIBUTING.md", "target-membership": [ "Tandem/resources" ] },
     { "path": "LICENSE.md", "target-membership": [ "Tandem/resources" ] },
     { "path": "README.md", "target-membership": [ "Tandem/resources" ] },
