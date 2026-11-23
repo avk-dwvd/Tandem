@@ -295,4 +295,292 @@ struct SQLiteFoundationTests {
 
         #expect(try rows[0].string("value") == "Tandem")
     }
+    
+    @Test("Embedded NUL survives TEXT round-trip")
+    func embeddedNUL() throws {
+        let (db, directory) = try temporaryDatabase()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try db.execute("CREATE TABLE strings (value TEXT NOT NULL)")
+
+        let original = "Before\u{0000}After 🚀"
+
+        try db.execute(
+            "INSERT INTO strings VALUES (?)",
+            [original.sqliteValue]
+        )
+
+        let rows = try db.query(
+            "SELECT value, length(CAST(value AS BLOB)) AS byte_count FROM strings"
+        )
+
+        #expect(try rows[0].string("value") == original)
+        #expect(
+            try rows[0].int64("byte_count") ==
+            Int64(original.utf8.count)
+        )
+    }
+
+    @Test("Empty TEXT remains TEXT")
+    func emptyText() throws {
+        let (db, directory) = try temporaryDatabase()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try db.execute("CREATE TABLE strings (value TEXT)")
+
+        try db.execute(
+            "INSERT INTO strings VALUES (?)",
+            ["".sqliteValue]
+        )
+
+        let rows = try db.query(
+            "SELECT value, typeof(value) AS storage_type FROM strings"
+        )
+
+        #expect(try rows[0].string("value") == "")
+        #expect(try rows[0].string("storage_type") == "text")
+    }
+    
+    @Test("Transaction handle expires after commit")
+    func transactionExpiresAfterCommit() throws {
+        let (db, directory) = try temporaryDatabase()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try db.execute("CREATE TABLE items (id INTEGER)")
+
+        var escaped: SQLiteTransaction?
+
+        try db.transaction { tx in
+            escaped = tx
+            try tx.execute("INSERT INTO items VALUES (1)")
+        }
+
+        #expect(throws: SQLiteTransactionError.self) {
+            try escaped?.execute("INSERT INTO items VALUES (2)")
+        }
+
+        let count = try db.scalarInt64(
+            "SELECT COUNT(*) AS value FROM items"
+        )
+
+        #expect(count == 1)
+    }
+
+    @Test("Transaction handle expires after rollback")
+    func transactionExpiresAfterRollback() throws {
+        let (db, directory) = try temporaryDatabase()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try db.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY)"
+        )
+
+        var escaped: SQLiteTransaction?
+
+        #expect(throws: SQLiteError.self) {
+            try db.transaction { tx in
+                escaped = tx
+                try tx.execute("INSERT INTO items VALUES (1)")
+                try tx.execute("INSERT INTO items VALUES (1)")
+            }
+        }
+
+        #expect(throws: SQLiteTransactionError.self) {
+            try escaped?.query("SELECT * FROM items")
+        }
+
+        let count = try db.scalarInt64(
+            "SELECT COUNT(*) AS value FROM items"
+        )
+
+        #expect(count == 0)
+    }
+
+    @Test("Nested transactions are rejected")
+    func nestedTransactions() throws {
+        let (db, directory) = try temporaryDatabase()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try db.execute("CREATE TABLE items (id INTEGER)")
+
+        #expect(throws: SQLiteError.self) {
+            try db.transaction { outer in
+                try outer.execute("INSERT INTO items VALUES (1)")
+
+                try db.transaction { inner in
+                    try inner.execute("INSERT INTO items VALUES (2)")
+                }
+            }
+        }
+
+        let count = try db.scalarInt64(
+            "SELECT COUNT(*) AS value FROM items"
+        )
+
+        #expect(count == 0)
+    }
+    
+    @Test("Closed connection rejects reads and writes")
+    func closedConnectionRejectsOperations() throws {
+        let (db, directory) = try temporaryDatabase()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        try db.execute("CREATE TABLE items (id INTEGER)")
+        db.close()
+
+        #expect(throws: SQLiteError.self) {
+            try db.query("SELECT * FROM items")
+        }
+
+        #expect(throws: SQLiteError.self) {
+            try db.execute("INSERT INTO items VALUES (1)")
+        }
+    }
+
+    @Test("Closing a connection twice is safe")
+    func repeatedClose() throws {
+        let (db, directory) = try temporaryDatabase()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        db.close()
+        db.close()
+
+        #expect(throws: SQLiteError.self) {
+            try db.scalarInt64("SELECT 1 AS value")
+        }
+    }
+
+    @Test("Read-only connection can read WAL database")
+    func readOnlyConnection() throws {
+        let (writer, directory) = try temporaryDatabase()
+        defer {
+            writer.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let url = directory.appendingPathComponent("tasks.db")
+
+        try writer.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)"
+        )
+
+        try writer.execute(
+            "INSERT INTO items VALUES (?, ?)",
+            [.integer(1), .text("Tandem")]
+        )
+
+        let reader = try SQLiteConnection(
+            at: url,
+            mode: .readOnly
+        )
+        defer { reader.close() }
+
+        let rows = try reader.query(
+            "SELECT title FROM items WHERE id = ?",
+            [.integer(1)]
+        )
+
+        #expect(rows.count == 1)
+        #expect(try rows[0].string("title") == "Tandem")
+    }
+
+    @Test("Read-only connection rejects writes")
+    func readOnlyRejectsWrites() throws {
+        let (writer, directory) = try temporaryDatabase()
+        defer {
+            writer.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let url = directory.appendingPathComponent("tasks.db")
+
+        try writer.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY)"
+        )
+
+        let reader = try SQLiteConnection(
+            at: url,
+            mode: .readOnly
+        )
+        defer { reader.close() }
+
+        #expect(throws: SQLiteError.self) {
+            try reader.execute(
+                "INSERT INTO items VALUES (1)"
+            )
+        }
+
+        let count = try writer.scalarInt64(
+            "SELECT COUNT(*) AS value FROM items"
+        )
+
+        #expect(count == 0)
+    }
+
+    @Test("Writer changes are visible to an existing reader")
+    func walReaderSeesCommittedChanges() throws {
+        let (writer, directory) = try temporaryDatabase()
+        defer {
+            writer.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let url = directory.appendingPathComponent("tasks.db")
+
+        try writer.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY)"
+        )
+
+        let reader = try SQLiteConnection(
+            at: url,
+            mode: .readOnly
+        )
+        defer { reader.close() }
+
+        let initialCount = try reader.scalarInt64(
+            "SELECT COUNT(*) AS value FROM items"
+        )
+
+        #expect(initialCount == 0)
+
+        try writer.transaction { transaction in
+            try transaction.execute(
+                "INSERT INTO items VALUES (1)"
+            )
+
+            try transaction.execute(
+                "INSERT INTO items VALUES (2)"
+            )
+        }
+
+        let updatedCount = try reader.scalarInt64(
+            "SELECT COUNT(*) AS value FROM items"
+        )
+
+        #expect(updatedCount == 2)
+    }
+
+
+
 }
